@@ -84,6 +84,9 @@ Add to your Claude Code MCP config (`~/.claude/mcp.json` or project `.mcp.json`)
 |---|---|---|
 | `REDACT_DATA_DIR` | `./data` | Directory for mapping state and audit logs |
 | `REDACT_AUDIT_LOG` | `false` | Set to `true` to enable JSONL audit logging |
+| `REDACT_ALLOWED_ROOTS` | unset | Path-separated list of roots that `redact_read_file` may read inside. Unset means no root restriction. |
+| `REDACT_ALLOW_SENSITIVE_PATHS` | `false` | Set to `true` to let `redact_read_file` open credential stores it refuses by default |
+| `REDACT_MAX_FILE_BYTES` | `10485760` | Size ceiling for `redact_read_file` |
 
 ## What Gets Detected
 
@@ -151,6 +154,36 @@ For pentest workflows, this is the critical tool. Claude calls it instead of cur
 5. Returns sanitized response to Claude
 
 Claude never sees the real response data. All deobfuscation and obfuscation steps are audit-logged.
+
+### `redact_read_file` — Read Policy
+
+The server instructs Claude to route file reads through `redact_read_file`. That makes the tool a sink which untrusted content can reach. A prompt injection inside a proxied HTTP response, a scraped page, or a pasted capture can name the path, and the host's own `Read` permission rules do not apply to an MCP tool argument. The tool therefore applies its own policy.
+
+Every check runs on the **canonical path**, after the server resolves symlinks and `..` segments. The server then reads that canonical path, not the argument it received.
+
+**Credential-store deny list (on by default).** The obfuscation engine is regex and NER based. It cannot sanitize an SSH private key, a keyring, a keychain, or a browser cookie database, so reading one through this tool would put raw secret material in Claude's context. That is the outcome the server exists to prevent. The tool refuses these, whatever path spelling reaches it:
+
+| Class | Examples |
+|---|---|
+| SSH | `~/.ssh/`, any `id_rsa`/`id_ed25519`/`authorized_keys` |
+| Cloud | `~/.aws/`, `~/.config/gcloud/`, `~/.azure/`, `~/.kube/`, `~/.docker/config.json` |
+| Keyrings | `~/.gnupg/`, `~/Library/Keychains/`, `*.keychain-db` |
+| Tokens | `~/.config/gh/`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, `.credentials.json`, `.claude.json` |
+| History | `.bash_history`, `.zsh_history`, `.python_history`, and similar |
+| Browsers | Chrome, Firefox, Brave, and Safari profiles, `Cookies`, `Login Data` |
+| System | `/etc/shadow`, `/etc/master.passwd`, `/etc/sudoers`, `/proc/<pid>/environ` |
+
+Set `REDACT_ALLOW_SENSITIVE_PATHS=true` to lift the deny list when an engagement genuinely needs one of these files.
+
+**Root allow list (off by default).** Set `REDACT_ALLOWED_ROOTS` and the tool refuses any canonical path outside those roots. A symlink inside a root that points outside it is refused too.
+
+```bash
+REDACT_ALLOWED_ROOTS="/Users/me/engagements:/tmp/captures"
+```
+
+Set this for **any deployment where the caller is not the same user as the server process**: a shared container, a multi-tenant host, or a non-stdio transport. In the default stdio plugin layout the caller is the local agent running as you, with its own `Read` and `Bash` tools, so a root restriction mainly narrows the blast radius of an injected tool call.
+
+**Other guards.** The tool refuses a directory, a FIFO, a socket, a device node, and a path containing a NUL byte. It refuses a file over `REDACT_MAX_FILE_BYTES`, because NER over a very large file stalls the server.
 
 ### `redact_audit_log` — Compliance Audit Trail
 
@@ -227,6 +260,7 @@ redact/
     ├── tsconfig.json              # ES2022, Node16 modules, strict
     └── src/
         ├── index.ts               # MCP server — 8 tools, server instructions
+        ├── path-policy.ts         # redact_read_file read policy — canonicalization, deny list, root allow list
         ├── mapping-engine.ts      # Bidirectional mapping, async obfuscate/deobfuscate, audit integration
         ├── pattern-detector.ts    # 19 regex patterns + async NER merge
         ├── fake-generator.ts      # Deterministic counter-based fake value generation
@@ -285,6 +319,11 @@ console.log(await engine.obfuscate("Email john@acme.com from 10.0.0.1"));
 ```
 
 ## Changelog
+
+### v2.1.0
+
+- **`redact_read_file` read policy** ([#1](https://github.com/r3352/redact-mcp/issues/1)) — The tool now resolves symlinks and `..` segments, then applies a policy to the canonical path and reads that path. A credential-store deny list is on by default. `REDACT_ALLOWED_ROOTS` confines reads to a set of roots. `REDACT_ALLOW_SENSITIVE_PATHS` and `REDACT_MAX_FILE_BYTES` tune it. The tool also refuses a directory, a non-regular file, and a NUL byte in the path.
+- **24 new tests** covering the deny list, root confinement, symlink escape, traversal, the override, and the type and size guards.
 
 ### v2.0.0
 

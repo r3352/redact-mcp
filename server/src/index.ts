@@ -16,9 +16,12 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { readFile } from 'node:fs/promises';
 import { MappingEngine } from './mapping-engine.js';
+import { checkReadPath, policyFromEnv } from './path-policy.js';
 import type { MappingType } from './fake-generator.js';
 
 const DATA_DIR = process.env.REDACT_DATA_DIR || process.env.CLAUDE_PLUGIN_DATA || './data';
+
+const READ_PATH_POLICY = policyFromEnv();
 
 const engine = new MappingEngine(DATA_DIR);
 
@@ -30,7 +33,7 @@ const server = new Server(
 
 1. NEVER use curl, fetch, Bash HTTP commands, or WebFetch for requests to target systems. ALWAYS use redact_proxy_request instead — it makes the real request and auto-obfuscates the response before you see it.
 
-2. NEVER use the Read tool for client data files, configs, or logs. ALWAYS use redact_read_file instead — it auto-obfuscates file contents.
+2. NEVER use the Read tool for client data files, configs, or logs. ALWAYS use redact_read_file instead — it auto-obfuscates file contents. redact_read_file is for engagement data. It refuses the operator's own credential stores, and it is not a way to reach a path the host would otherwise gate.
 
 3. When the user pastes text containing potential sensitive data (IPs, hostnames, emails, API keys, credentials, names, organizations, locations), IMMEDIATELY pass it through redact_obfuscate BEFORE analyzing or echoing it.
 
@@ -91,11 +94,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'redact_read_file',
-      description: 'Reads a file from disk and returns its content with all detected PII obfuscated. Use this INSTEAD of the Read tool for any client data files, config files, or logs that may contain sensitive information.',
+      description: 'Reads a file from disk and returns its content with all detected PII obfuscated. Use this INSTEAD of the Read tool for any client data files, config files, or logs that may contain sensitive information. The server refuses a path that resolves into a credential store (SSH keys, cloud credentials, keyrings, browser profiles, shell history), because the obfuscation engine cannot sanitize those formats. When REDACT_ALLOWED_ROOTS is set, the server also refuses a path outside those roots.',
       inputSchema: {
         type: 'object' as const,
         properties: {
-          path: { type: 'string', description: 'Absolute path to the file to read' },
+          path: { type: 'string', description: 'Absolute path to the file to read. The server resolves symlinks and applies its read policy to the canonical path.' },
           encoding: { type: 'string', description: 'File encoding', default: 'utf-8' },
         },
         required: ['path'],
@@ -236,8 +239,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       const encoding = (args?.encoding as BufferEncoding) || 'utf-8';
 
+      // Resolve symlinks and apply the read policy before touching the file.
+      // The read uses the canonical path the policy approved, not the argument.
+      const decision = await checkReadPath(path, READ_PATH_POLICY);
+      if (!decision.allowed) {
+        return { content: [{ type: 'text', text: `Error reading file: ${decision.reason}` }] };
+      }
+
       try {
-        const content = await readFile(path, encoding);
+        const content = await readFile(decision.canonicalPath, encoding);
         const obfuscated = await engine.obfuscate(content, 'file_read');
         return { content: [{ type: 'text', text: obfuscated }] };
       } catch (err) {

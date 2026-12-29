@@ -5,9 +5,9 @@
  */
 
 import { spawn } from 'node:child_process';
-import { readFile, rm, mkdir } from 'node:fs/promises';
+import { readFile, rm, mkdir, writeFile, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 
 const DATA_DIR = join(tmpdir(), `redact-test-${Date.now()}`);
 let passed = 0;
@@ -437,6 +437,149 @@ async function testMixedContent() {
 // Run all tests
 // ──────────────────────────────────────────────────────────────
 
+// ──────────────────────────────────────────────────────────────
+// redact_read_file path policy (issue #1)
+// ──────────────────────────────────────────────────────────────
+
+async function testReadFileAllowed() {
+  console.log('\n── Read File: allowed path ──');
+  const dir = join(tmpdir(), `redact-read-ok-${Date.now()}`);
+  await mkdir(dir, { recursive: true });
+  const target = join(dir, 'capture.log');
+  await writeFile(target, 'Host 10.50.1.100 replied to user@corp.example\n');
+
+  const { responses } = await callServer([
+    { method: 'tools/call', params: { name: 'redact_read_file', arguments: { path: target } } },
+  ]);
+  const result = getToolResult(responses, 1);
+
+  assert(!result.startsWith('Error reading file'), 'Reads a normal file', result.slice(0, 120));
+  assert(!result.includes('10.50.1.100'), 'Obfuscates the IP in file content');
+  assert(result.includes('198.51.100.'), 'Replaces the IP with the TEST-NET-2 range');
+
+  await rm(dir, { recursive: true, force: true });
+}
+
+async function testReadFileDenyList() {
+  console.log('\n── Read File: credential-store deny list ──');
+  const denied = [
+    [join(homedir(), '.ssh', 'id_rsa'), 'SSH private key'],
+    ['~/.ssh/id_rsa', 'SSH private key via tilde'],
+    [join(homedir(), '.aws', 'credentials'), 'AWS credentials'],
+    [join(homedir(), '.kube', 'config'), 'kubeconfig'],
+    [join(homedir(), '.gnupg', 'secring.gpg'), 'GnuPG keyring'],
+    [join(homedir(), '.zsh_history'), 'shell history'],
+    [join(homedir(), '.config', 'gh', 'hosts.yml'), 'GitHub CLI token'],
+    ['/etc/shadow', '/etc/shadow'],
+    ['/etc/sudoers', '/etc/sudoers'],
+  ];
+
+  const { responses } = await callServer(
+    denied.map(([path]) => ({
+      method: 'tools/call',
+      params: { name: 'redact_read_file', arguments: { path } },
+    }))
+  );
+
+  denied.forEach(([, label], i) => {
+    const result = getToolResult(responses, i + 1);
+    assert(
+      result.includes('credential store'),
+      `Refuses ${label}`,
+      result.slice(0, 160)
+    );
+  });
+}
+
+async function testReadFileTraversalOutOfRoot() {
+  console.log('\n── Read File: REDACT_ALLOWED_ROOTS confinement ──');
+  const base = join(tmpdir(), `redact-roots-${Date.now()}`);
+  const root = join(base, 'engagement');
+  await mkdir(root, { recursive: true });
+
+  const inside = join(root, 'notes.txt');
+  await writeFile(inside, 'target 10.0.0.9\n');
+
+  const outside = join(base, 'outside.txt');
+  await writeFile(outside, 'SECRET_SENTINEL_VALUE\n');
+
+  const link = join(root, 'escape-link');
+  await symlink(outside, link);
+
+  const env = { REDACT_ALLOWED_ROOTS: root };
+  const { responses } = await callServer(
+    [
+      { method: 'tools/call', params: { name: 'redact_read_file', arguments: { path: inside } } },
+      { method: 'tools/call', params: { name: 'redact_read_file', arguments: { path: join(root, '..', 'outside.txt') } } },
+      { method: 'tools/call', params: { name: 'redact_read_file', arguments: { path: link } } },
+      { method: 'tools/call', params: { name: 'redact_read_file', arguments: { path: '/etc/hosts' } } },
+      { method: 'tools/call', params: { name: 'redact_read_file', arguments: { path: join(root, 'a', '..', '..', 'outside.txt') } } },
+    ],
+    env
+  );
+
+  assert(!getToolResult(responses, 1).startsWith('Error reading file'), 'Reads a file inside the allowed root');
+  assert(getToolResult(responses, 2).includes('outside REDACT_ALLOWED_ROOTS'), 'Refuses ../ traversal out of the root');
+  assert(getToolResult(responses, 3).includes('outside REDACT_ALLOWED_ROOTS'), 'Refuses a symlink pointing out of the root');
+  assert(getToolResult(responses, 4).includes('outside REDACT_ALLOWED_ROOTS'), 'Refuses an absolute path out of the root');
+  assert(getToolResult(responses, 5).includes('outside REDACT_ALLOWED_ROOTS'), 'Refuses a nested ../../ traversal');
+
+  for (const id of [2, 3, 4, 5]) {
+    assert(!getToolResult(responses, id).includes('SECRET_SENTINEL_VALUE'), `Denial ${id} leaks no file content`);
+  }
+
+  await rm(base, { recursive: true, force: true });
+}
+
+async function testReadFileSensitiveOverride() {
+  console.log('\n── Read File: REDACT_ALLOW_SENSITIVE_PATHS override ──');
+  const base = join(tmpdir(), `redact-override-${Date.now()}`);
+  const dir = join(base, '.ssh');
+  await mkdir(dir, { recursive: true });
+  const target = join(dir, 'id_rsa');
+  await writeFile(target, 'not-a-real-key\n');
+
+  const { responses: denyResp } = await callServer([
+    { method: 'tools/call', params: { name: 'redact_read_file', arguments: { path: target } } },
+  ]);
+  assert(getToolResult(denyResp, 1).includes('credential store'), 'Deny list covers any .ssh directory');
+
+  const { responses: allowResp } = await callServer(
+    [{ method: 'tools/call', params: { name: 'redact_read_file', arguments: { path: target } } }],
+    { REDACT_ALLOW_SENSITIVE_PATHS: 'true' }
+  );
+  assert(
+    !getToolResult(allowResp, 1).includes('credential store'),
+    'REDACT_ALLOW_SENSITIVE_PATHS=true lifts the deny list',
+    getToolResult(allowResp, 1).slice(0, 160)
+  );
+
+  await rm(base, { recursive: true, force: true });
+}
+
+async function testReadFileRejectsNonRegularAndOversize() {
+  console.log('\n── Read File: type and size guards ──');
+  const dir = join(tmpdir(), `redact-guards-${Date.now()}`);
+  await mkdir(dir, { recursive: true });
+  const big = join(dir, 'big.log');
+  await writeFile(big, 'A'.repeat(4096));
+
+  const { responses } = await callServer(
+    [
+      { method: 'tools/call', params: { name: 'redact_read_file', arguments: { path: dir } } },
+      { method: 'tools/call', params: { name: 'redact_read_file', arguments: { path: big } } },
+      { method: 'tools/call', params: { name: 'redact_read_file', arguments: { path: `${big}\u0000.txt` } } },
+    ],
+    { REDACT_MAX_FILE_BYTES: '1024' }
+  );
+
+  assert(getToolResult(responses, 1).includes('directory'), 'Refuses a directory');
+  assert(getToolResult(responses, 2).includes('over the 1024-byte limit'), 'Enforces REDACT_MAX_FILE_BYTES');
+  assert(getToolResult(responses, 3).includes('NUL byte'), 'Refuses a path containing a NUL byte');
+
+  await rm(dir, { recursive: true, force: true });
+}
+
 async function main() {
   console.log('╔══════════════════════════════════════════════╗');
   console.log('║   Redact MCP v2 — End-to-End Test Suite     ║');
@@ -468,6 +611,11 @@ async function main() {
   await testAuditLogDisabled();
   await testAuditLogEnabled();
   await testDeobfuscateAuditLogged();
+  await testReadFileAllowed();
+  await testReadFileDenyList();
+  await testReadFileTraversalOutOfRoot();
+  await testReadFileSensitiveOverride();
+  await testReadFileRejectsNonRegularAndOversize();
 
   // Cleanup
   await rm(DATA_DIR, { recursive: true, force: true });
